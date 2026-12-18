@@ -1,0 +1,295 @@
+# ============================================================
+# Office speaker - Loud Esparagus
+# ESPHome + Sendspin + Bluetooth A2DP
+# ============================================================
+
+substitutions:
+  name: office-speaker
+  friendly_name: Office speaker
+  i2s_lrclk_pin: GPIO25
+  i2s_bclk_pin: GPIO26
+  i2s_dout_pin: GPIO22
+  dac_enable_pin: GPIO13
+  rgb_led_pin: GPIO33
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.10.0
+  name_add_mac_suffix: false
+  on_boot:
+    priority: -100
+    then:
+      # A2DP absolute volume defaults low until the phone sends one.
+      - number.set:
+          id: bt_volume
+          value: 127
+  platformio_options:
+    board_build.flash_mode: dio
+  project:
+    name: sonocotta.loud-esparagus-sendspin
+    version: "1.0"
+
+esp32:
+  board: esp32dev
+  variant: ESP32
+  flash_size: 8MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    advanced:
+      minimum_chip_revision: "3.1"
+      # ESP32 + Bluetooth + Wi-Fi + audio: free internal IRAM for the BT/Wi-Fi stacks.
+      sram1_as_iram: true
+    sdkconfig_options:
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"
+      CONFIG_ESP_WIFI_RX_IRAM_OPT: "y"
+      CONFIG_ESP_WIFI_IRAM_OPT: "y"
+      CONFIG_ESP_WIFI_EXTRA_IRAM_OPT: "y"
+      CONFIG_LWIP_IRAM_OPTIMIZATION: "y"
+
+psram:
+  mode: quad
+  speed: 80MHz
+  ignore_not_found: false
+
+logger:
+  level: INFO
+  baud_rate: 115200
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret ap_password
+
+api:
+  encryption:
+    key: !secret api_key
+  # Without a persistent API client ESPHome reboots after 15 min by default,
+  # which was dropping the Bluetooth link every 15 minutes.
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Dual MAX98357 I2S output.
+i2s_audio:
+  id: i2s_out
+  i2s_lrclk_pin: ${i2s_lrclk_pin}
+  i2s_bclk_pin: ${i2s_bclk_pin}
+
+speaker:
+  - platform: i2s_audio
+    id: loud_speaker
+    i2s_audio_id: i2s_out
+    dac_type: external
+    i2s_dout_pin: ${i2s_dout_pin}
+    channel: stereo
+    sample_rate: 44100
+    bits_per_sample: 16bit
+    buffer_duration: 100ms
+    timeout: never
+
+audio:
+  codecs:
+    flac:
+      buffer_memory: internal
+
+sendspin:
+  id: sendspin_hub
+  manufacturer: Sonocotta
+  model: Loud Esparagus
+
+media_source:
+  - platform: sendspin
+    id: sendspin_audio
+    sample_rate: 44100
+    codecs:
+      - flac
+      - pcm
+    # 1 MB jitter buffer; 100 kB underruns with BT active.
+    buffer_size: 1000000
+    decode_memory: internal
+    static_delay_adjustable: true
+
+  - platform: a2dp_sink
+    id: bt_audio
+    a2dp_sink_id: bt_hub
+
+# Local fork of PxPert/a2dp_sink with the PSRAM PCM queue, drain task,
+# playback-start arbitration, and pause-on-takeover.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [a2dp_sink, sendspin]
+
+a2dp_sink:
+  id: bt_hub
+  name: "${friendly_name}"
+  auto_reconnect: true
+  minimal_bluetooth: true
+
+  # A2DP has priority: the orchestrator stops the Sendspin media source, which
+  # calls client/leave only while its group is playing. On Bluetooth stop or
+  # disconnect, rejoin the previous Sendspin group at most once. The action is
+  # a no-op if this client never left its group.
+  on_playback_status:
+    then:
+      - if:
+          condition:
+            lambda: return playback == ESP_AVRC_PLAYBACK_STOPPED;
+          then:
+            - sendspin.rejoin_group:
+
+  on_audio_state:
+    then:
+      - if:
+          condition:
+            lambda: return state != ESP_A2D_AUDIO_STATE_STARTED;
+          then:
+            - sendspin.rejoin_group:
+
+  on_connection_state:
+    then:
+      - if:
+          condition:
+            lambda: return state == ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+          then:
+            - sendspin.rejoin_group:
+
+
+media_player:
+  - platform: speaker_source
+    id: loud_player
+    name: ${friendly_name}
+    volume_initial: 100%
+    media_pipeline:
+      speaker: loud_speaker
+      format: FLAC
+      num_channels: 2
+      sample_rate: 48000
+      sources:
+        - sendspin_audio
+        - bt_audio
+
+  - platform: sendspin
+    id: sendspin_group_player
+    name: "${friendly_name} Sendspin Group"
+
+switch:
+  # MAX98357 shutdown/enable.
+  - platform: gpio
+    id: enable_dac
+    name: "Enable DAC"
+    pin: ${dac_enable_pin}
+    restore_mode: ALWAYS_ON
+
+  - platform: a2dp_sink
+    type: bluetooth
+    id: bt_power
+    name: "Bluetooth"
+    a2dp_sink_id: bt_hub
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: a2dp_sink
+    type: connection
+    id: bt_connected
+    name: "Bluetooth Connected"
+    a2dp_sink_id: bt_hub
+
+  - platform: sendspin
+    type: enabled
+    name: "Sendspin"
+    id: sendspin_enabled
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: a2dp_sink
+    id: bt_volume
+    name: "Bluetooth Volume"
+    a2dp_sink_id: bt_hub
+
+sensor:
+  - platform: a2dp_sink
+    type: rssi
+    id: bt_rssi
+    name: "Bluetooth RSSI"
+    a2dp_sink_id: bt_hub
+
+  - platform: a2dp_sink
+    type: samplereate
+    id: bt_sample_rate
+    name: "Bluetooth Sample Rate"
+    a2dp_sink_id: bt_hub
+
+  - platform: sendspin
+    type: track_progress
+    name: "Sendspin Track Progress"
+
+text_sensor:
+  - platform: a2dp_sink
+    type: peername
+    id: bt_peer
+    name: "Bluetooth Device"
+    a2dp_sink_id: bt_hub
+
+  - platform: a2dp_sink
+    type: title
+    id: bt_title
+    name: "Bluetooth Title"
+    a2dp_sink_id: bt_hub
+
+  - platform: a2dp_sink
+    type: artist
+    id: bt_artist
+    name: "Bluetooth Artist"
+    a2dp_sink_id: bt_hub
+
+  - platform: sendspin
+    type: title
+    name: "Sendspin Title"
+
+  - platform: sendspin
+    type: artist
+    name: "Sendspin Artist"
+
+  - platform: sendspin
+    type: album
+    name: "Sendspin Album"
+
+  - platform: template
+    name: "A2DP diag"
+    id: a2dp_diag
+    internal: true
+    update_interval: 2s
+    lambda: |-
+      char buf[160];
+      snprintf(buf, sizeof(buf), "af=%d ps=%d oa=%d rq=%d drop=%u",
+               id(bt_audio)->is_audio_flowing(),
+               id(bt_audio)->is_pipeline_started(),
+               id(bt_audio)->is_output_active(),
+               id(bt_audio)->is_request_pending(),
+               (unsigned) id(bt_audio)->get_dropped_bytes());
+      return std::string(buf);
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    name: "Status LED"
+    pin: ${rgb_led_pin}
+    num_leds: 1
+    chipset: ws2812
+    channel_colors: GRB
+
+button:
+  - platform: restart
+    name: "Restart"
