@@ -4,15 +4,21 @@
 
 #include "esphome/components/audio/audio.h"
 #include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 
 #include <cmath>
+#include <cstring>
 
 namespace esphome::sendspin_ {
 
 ESPHOME_LOG_TAG(TAG, "sendspin.media_source");
 
 static constexpr char URI_PREFIX[] = "sendspin://";
+static constexpr char VOLUME_PREF_KEY[] = "sendspin_audio_volume";
+
+static uint32_t volume_pref_key() { return fnv1a_hash(VOLUME_PREF_KEY); }
 
 void SendspinMediaSource::setup() {
   this->player_role_ = this->parent_->get_player_role();
@@ -22,10 +28,57 @@ void SendspinMediaSource::setup() {
     return;
   }
 
-  // Push cached states to player role. They may have been set before setup() ran.
+  // Restore Sendspin's own volume separately from the speaker_source volume.
+  auto pref = global_preferences->make_preference<uint8_t>(volume_pref_key());
+  uint8_t saved = 0;
+  if (pref.load(&saved) && (saved & 0x7F) <= 100) {
+    this->cached_volume_ = (saved & 0x7F) / 100.0f;
+    this->cached_muted_ = (saved & 0x80) != 0;
+  }
+
   this->player_role_->update_volume(std::roundf(this->cached_volume_ * 100.0f));
   this->player_role_->update_muted(this->cached_muted_);
   this->player_role_->set_output_delay_adjustable(this->static_delay_adjustable_);
+}
+
+static void apply_gain(uint8_t *data, size_t length, uint8_t bits_per_sample, float gain) {
+  if (gain <= 0.0f) {
+    memset(data, 0, length);
+    return;
+  }
+
+  if (bits_per_sample == 16) {
+    for (size_t i = 0; i + 2 <= length; i += 2) {
+      int16_t sample;
+      memcpy(&sample, data + i, sizeof(sample));
+      float scaled = sample * gain;
+      int16_t out = static_cast<int16_t>(std::lroundf(scaled));
+      memcpy(data + i, &out, sizeof(out));
+    }
+  } else if (bits_per_sample == 24) {
+    for (size_t i = 0; i + 3 <= length; i += 3) {
+      int32_t sample = static_cast<int32_t>(data[i]) |
+                       (static_cast<int32_t>(data[i + 1]) << 8) |
+                       (static_cast<int32_t>(static_cast<int8_t>(data[i + 2])) << 16);
+      float scaled = sample * gain;
+      int32_t out = static_cast<int32_t>(std::lroundf(scaled));
+      if (out > 8388607) out = 8388607;
+      if (out < -8388608) out = -8388608;
+      data[i] = static_cast<uint8_t>(out & 0xFF);
+      data[i + 1] = static_cast<uint8_t>((out >> 8) & 0xFF);
+      data[i + 2] = static_cast<uint8_t>((out >> 16) & 0xFF);
+    }
+  } else if (bits_per_sample == 32) {
+    for (size_t i = 0; i + 4 <= length; i += 4) {
+      int32_t sample;
+      memcpy(&sample, data + i, sizeof(sample));
+      int64_t scaled = static_cast<int64_t>(std::llround(static_cast<double>(sample) * gain));
+      if (scaled > INT32_MAX) scaled = INT32_MAX;
+      if (scaled < INT32_MIN) scaled = INT32_MIN;
+      int32_t out = static_cast<int32_t>(scaled);
+      memcpy(data + i, &out, sizeof(out));
+    }
+  }
 }
 
 void SendspinMediaSource::dump_config() {
@@ -160,21 +213,8 @@ void SendspinMediaSource::handle_command(media_source::MediaSourceCommand comman
   }
 }
 
-// THREAD CONTEXT: Main loop (orchestrator -> source notification)
-void SendspinMediaSource::notify_volume_changed(float volume) {
-  this->cached_volume_ = volume;
-  if (this->player_role_) {
-    this->player_role_->update_volume(std::roundf(volume * 100.0f));
-  }
-}
-
-// THREAD CONTEXT: Main loop (orchestrator -> source notification)
-void SendspinMediaSource::notify_mute_changed(bool is_muted) {
-  this->cached_muted_ = is_muted;
-  if (this->player_role_) {
-    this->player_role_->update_muted(is_muted);
-  }
-}
+// THREAD CONTEXT: Main loop. The speaker_source master volume is independent for Bluetooth.
+// Sendspin volume/mute is kept locally and applied on the player's PCM output.
 
 // THREAD CONTEXT: Speaker playback callback thread (forwarded from the speaker).
 // PlayerRole::notify_audio_played() is documented as thread-safe for this use.
@@ -195,8 +235,17 @@ size_t SendspinMediaSource::on_audio_output(std::span<const uint8_t> pcm, const 
   }
 
   audio::AudioStreamInfo stream_info(format.bits_per_sample, format.channels, format.sample_rate);
+  float gain = this->cached_muted_ ? 0.0f : this->cached_volume_;
+  if (gain >= 0.999f) {
+    return this->write_output(pcm.data(), pcm.size(), timeout_ms, stream_info);
+  }
 
-  return this->write_output(pcm.data(), pcm.size(), timeout_ms, stream_info);
+  this->scaled_pcm_.resize(pcm.size());
+  if (!pcm.empty()) {
+    memcpy(this->scaled_pcm_.data(), pcm.data(), pcm.size());
+    apply_gain(this->scaled_pcm_.data(), this->scaled_pcm_.size(), format.bits_per_sample, gain);
+  }
+  return this->write_output(this->scaled_pcm_.data(), this->scaled_pcm_.size(), timeout_ms, stream_info);
 }
 
 // THREAD CONTEXT: Main loop (PlayerRoleListener lifecycle callback)
@@ -226,10 +275,20 @@ void SendspinMediaSource::on_stream_end() {
 }
 
 // THREAD CONTEXT: Main loop (PlayerRoleListener callback)
-void SendspinMediaSource::on_volume_changed(uint8_t volume) { this->request_volume_(volume / 100.0f); }
+void SendspinMediaSource::on_volume_changed(uint8_t volume) {
+  this->cached_volume_ = volume / 100.0f;
+  uint8_t state = static_cast<uint8_t>(volume) | (this->cached_muted_ ? 0x80 : 0);
+  auto pref = global_preferences->make_preference<uint8_t>(volume_pref_key());
+  pref.save(&state);
+}
 
 // THREAD CONTEXT: Main loop (PlayerRoleListener callback)
-void SendspinMediaSource::on_mute_changed(bool muted) { this->request_mute_(muted); }
+void SendspinMediaSource::on_mute_changed(bool muted) {
+  this->cached_muted_ = muted;
+  uint8_t state = static_cast<uint8_t>(std::roundf(this->cached_volume_ * 100.0f)) | (muted ? 0x80 : 0);
+  auto pref = global_preferences->make_preference<uint8_t>(volume_pref_key());
+  pref.save(&state);
+}
 
 }  // namespace esphome::sendspin_
 

@@ -11,6 +11,7 @@
 #include <sendspin/player_role.h>
 
 #include <span>
+#include <vector>
 
 namespace esphome::sendspin_ {
 
@@ -35,8 +36,6 @@ class SendspinMediaSource final : public SendspinChild,
   bool can_handle(const std::string &uri) const override;
   bool has_internal_playlist() const override { return true; }
 
-  void notify_volume_changed(float volume) override;
-  void notify_mute_changed(bool is_muted) override;
   void notify_audio_played(uint32_t frames, int64_t timestamp) override;
 
  protected:
@@ -61,9 +60,12 @@ class SendspinMediaSource final : public SendspinChild,
 
   sendspin::PlayerRole *player_role_{nullptr};
 
-  float cached_volume_{0.0f};
-
+  // Sendspin's own volume/mute, applied to its PCM locally so the speaker_source
+  // media player volume stays independent for Bluetooth.
+  float cached_volume_{1.0f};
   bool cached_muted_{false};
+  std::vector<uint8_t> scaled_pcm_;
+
   bool stream_active_{false};
   bool pending_start_{false};
   uint32_t pending_start_ms_{0};

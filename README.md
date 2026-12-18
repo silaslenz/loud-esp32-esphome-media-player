@@ -54,5 +54,6 @@ Bluetooth retry while audio flows, stale URI rejection, and no automatic AVRCP
 `PLAY` on connect.
 
 Local `sendspin` changes: `sendspin.rejoin_group` with left-group tracking,
-`STOP` always releasing the pipeline, and retrying a start request if a
-concurrent A2DP request replaced it.
+`STOP` always releasing the pipeline, retrying a start request if a concurrent
+A2DP request replaced it, and applying Sendspin's own volume locally so Bluetooth
+uses the speaker volume independently.
