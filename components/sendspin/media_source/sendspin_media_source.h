@@ -11,7 +11,6 @@
 #include <sendspin/player_role.h>
 
 #include <span>
-#include <vector>
 
 namespace esphome::sendspin_ {
 
@@ -64,7 +63,7 @@ class SendspinMediaSource final : public SendspinChild,
   // media player volume stays independent for Bluetooth.
   float cached_volume_{1.0f};
   bool cached_muted_{false};
-  std::vector<uint8_t> scaled_pcm_;
+  uint8_t gain_buffer_[256];
 
   bool stream_active_{false};
   bool pending_start_{false};

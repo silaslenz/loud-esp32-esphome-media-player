@@ -240,12 +240,35 @@ size_t SendspinMediaSource::on_audio_output(std::span<const uint8_t> pcm, const 
     return this->write_output(pcm.data(), pcm.size(), timeout_ms, stream_info);
   }
 
-  this->scaled_pcm_.resize(pcm.size());
-  if (!pcm.empty()) {
-    memcpy(this->scaled_pcm_.data(), pcm.data(), pcm.size());
-    apply_gain(this->scaled_pcm_.data(), this->scaled_pcm_.size(), format.bits_per_sample, gain);
+  const size_t sample_bytes = format.bits_per_sample / 8;
+  if (sample_bytes == 0) {
+    return this->write_output(pcm.data(), pcm.size(), timeout_ms, stream_info);
   }
-  return this->write_output(this->scaled_pcm_.data(), this->scaled_pcm_.size(), timeout_ms, stream_info);
+
+  // Scale in a fixed member buffer; allocating or using a large stack buffer
+  // during audio output can fail under memory pressure and abort the sync task.
+  const uint8_t *src = pcm.data();
+  size_t remaining = pcm.size();
+  size_t written_total = 0;
+  while (remaining > 0) {
+    size_t chunk = remaining < sizeof(this->gain_buffer_) ? remaining : sizeof(this->gain_buffer_);
+    if (chunk < remaining) {
+      chunk -= chunk % sample_bytes;
+      if (chunk == 0) {
+        break;
+      }
+    }
+    memcpy(this->gain_buffer_, src, chunk);
+    apply_gain(this->gain_buffer_, chunk, format.bits_per_sample, gain);
+    size_t written = this->write_output(this->gain_buffer_, chunk, timeout_ms, stream_info);
+    written_total += written;
+    if (written < chunk) {
+      break;
+    }
+    src += chunk;
+    remaining -= chunk;
+  }
+  return written_total;
 }
 
 // THREAD CONTEXT: Main loop (PlayerRoleListener lifecycle callback)
