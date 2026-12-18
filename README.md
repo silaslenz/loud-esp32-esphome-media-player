@@ -28,13 +28,12 @@ ESP32-S2/S3/C3/C6/H2.
 ## Files
 
 - `office-speaker.yaml` — Office speaker firmware.
-- `loud-esparagus.yaml` — Kitchen / Loud Esparagus speaker firmware (same
-  hardware and fixes; separate API/OTA credentials).
-- `components/a2dp_sink/` — local A2DP component fork. Only
-  `media_source/a2dp_sink_media_source.{h,cpp}` differ from upstream
-  `PxPert/a2dp_sink` commit `4e6ab3864f7c08d8f931170a116d43c22d49767e`.
-- `components/sendspin/` — local Sendspin component with the group-rejoin
-  tracking and start-request retry.
+- `kitchen-speaker.yaml` — Kitchen speaker (Loud Esparagus hardware) firmware
+  (same hardware and fixes; separate API/OTA credentials).
+- `components/a2dp_sink/` — local fork of `PxPert/a2dp_sink` commit
+  `4e6ab3864f7c08d8f931170a116d43c22d49767e`.
+- `components/sendspin/` — local fork of ESPHome 2026.12.1's `sendspin`
+  component with small local patches.
 - `secrets.yaml` — Wi-Fi/API/OTA credentials for both speakers; gitignored,
   keep private.
 - `secrets.yaml.example` — template for `secrets.yaml`.
@@ -110,6 +109,53 @@ The local fork changes only the media-source bridge:
 SBC decoding, AVRCP metadata, volume, RSSI, and the hub are unchanged upstream.
 A2DP runs at its native rate (typically 44.1 kHz); the I2S speaker reconfigures
 between 44.1 and 48 kHz for Sendspin.
+
+## Provenance and local patches
+
+This project vendors and modifies two upstream components. The upstream sources
+and their licenses are:
+
+- [`PxPert/a2dp_sink`](https://github.com/PxPert/a2dp_sink) at commit
+  [`4e6ab3864f7c08d8f931170a116d43c22d49767e`](https://github.com/PxPert/a2dp_sink/commit/4e6ab3864f7c08d8f931170a116d43c22d49767e)
+  — base for `components/a2dp_sink/`. The repository currently has no
+  `LICENSE` file; all rights remain with its author. Its `ESP32-A2DP`
+  dependency is fetched from [`PxPert/ESP32-A2DP`](https://github.com/PxPert/ESP32-A2DP),
+  an Apache-2.0 fork of [`pschatzmann/ESP32-A2DP`](https://github.com/pschatzmann/ESP32-A2DP).
+- Earlier buffered A2DP bridge work by @HeckyTwo in
+  [`sonocotta/esparagus-media-center#95 (comment)`](https://github.com/sonocotta/esparagus-media-center/issues/95#issuecomment-5469923127)
+  — inspiration for the PSRAM queue + dedicated drain-task design. This fork
+  uses a 64 KiB PSRAM ring buffer and drain task, but does **not** include that
+  comment's 44.1→48 kHz resampler or 12 KiB prefill; instead the I2S speaker
+  reconfigures to the source rate.
+- [`esphome/esphome` `sendspin` component, tag `2026.12.1`](https://github.com/esphome/esphome/tree/2026.12.1/esphome/components/sendspin)
+  — base for `components/sendspin/`. ESPHome's C++ code is GPLv3 and its Python
+  code is MIT; see [`LICENSE`](https://github.com/esphome/esphome/blob/2026.12.1/LICENSE).
+  It pulls [`Sendspin/sendspin-cpp`](https://github.com/Sendspin/sendspin-cpp)
+  `0.10.0` (Apache-2.0).
+
+Local `a2dp_sink` patches relative to PxPert's component:
+
+- Non-blocking BT callback feeding a 64 KiB PSRAM ring buffer, drained by the
+  `a2dp_pcm_drain` task; queued PCM is discarded when another source owns the
+  pipeline.
+- Buffer reset on stop, pause, disconnect, and sample-rate change; reset also
+  works when the drain task could not be created.
+- Pipeline claimed on playback start/audio flowing, not on connect; Bluetooth
+  retries the pipeline every 2 s while audio is flowing; stale queued URIs are
+  rejected when no A2DP audio is active.
+- `STOP` leaves the Bluetooth link/stream alive so Bluetooth can reclaim later;
+  pause/stop/disconnect clear `audio_playing`, `audio_flowing`, and
+  `pipeline_started`; AVRCP `PLAY` is not sent automatically on connect.
+
+Local `sendspin` patches relative to ESPHome 2026.12.1:
+
+- `sendspin.rejoin_group` action; the hub records whether `client/leave` was
+  actually sent and sends at most one `SWITCH` command to rejoin the previous
+  group.
+- `STOP` always releases the media pipeline (`on_stream_end()`), including when
+  the group is already idle/paused or Sendspin is disabled.
+- Stream-start tracking retries a start request if a concurrent A2DP request
+  replaced it in the orchestrator queue, and clears pending state on stream end.
 
 ## Sendspin notes
 
